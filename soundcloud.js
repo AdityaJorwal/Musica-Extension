@@ -4,9 +4,7 @@
  */
 globalThis.soundcloud = {
   _clientIds: [
-    'QNR5nrdLOvApYERC8AOUr3VjRfHnLjle',
-    'a3e059563d7fd3372b49b37f00a00bcf',
-    'iZIs9mchVcX5lhVRyQGGAYlNPVldzAoX'
+    'AIHZZjzO6rIdedSyW65nc3VZfwnq6n8n'
   ],
   _activeClientIndex: 0,
 
@@ -130,11 +128,20 @@ globalThis.soundcloud = {
         break;
       }
     }
+    if (!chosen) {
+      for (var k = 0; k < trans.length; k++) {
+        if (trans[k].format && trans[k].format.mime_type && trans[k].format.mime_type.indexOf('mp4a') !== -1) {
+          chosen = trans[k];
+          break;
+        }
+      }
+    }
     if (!chosen) chosen = trans[0];
     if (!chosen || !chosen.url) return '';
+    var sep = chosen.url.indexOf('?') === -1 ? '?client_id=' : '&client_id=';
     return JSON.stringify({
       nextRequest: {
-        url: chosen.url + '?client_id=' + this._clientId(),
+        url: chosen.url + sep + this._clientId(),
         method: 'GET'
       }
     });
