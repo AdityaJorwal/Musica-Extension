@@ -1,21 +1,31 @@
 /**
- * Musica Extension – SoundCloud Free Resolver
- * Protocol v2: URL builder + response parser.
- * Resolves any search query into a direct redirection SoundCloud stream URL.
+ * Musica Extension - SoundCloud Free Resolver
+ * Protocol v4: Multi-clientId failover + progressive & HLS transcoding support.
  */
 globalThis.soundcloud = {
+  _clientIds: [
+    'QNR5nrdLOvApYERC8AOUr3VjRfHnLjle',
+    'a3e059563d7fd3372b49b37f00a00bcf',
+    'iZIs9mchVcX5lhVRyQGGAYlNPVldzAoX'
+  ],
+  _activeClientIndex: 0,
 
-  /**
-   * 1. THE SEARCH LAYER: Allows searching SoundCloud directly.
-   */
-  getSearchUrl: function(query) {
-    return 'https://api-v2.soundcloud.com/search/tracks?q=' +
-      encodeURIComponent(query) + '&client_id=QNR5nrdLOvApYERC8AOUr3VjRfHnLjle&limit=10';
+  _clientId: function() {
+    return this._clientIds[this._activeClientIndex] || this._clientIds[0];
   },
 
-  /**
-   * 2. THE PARSER LAYER: Transforms SoundCloud search results into track objects.
-   */
+  getSearchUrls: function(query) {
+    var q = encodeURIComponent(query || '');
+    var urls = [];
+    for (var i = 0; i < this._clientIds.length; i++) {
+      urls.push(
+        'https://api-v2.soundcloud.com/search/tracks?q=' + q +
+        '&client_id=' + this._clientIds[i] + '&limit=12'
+      );
+    }
+    return urls;
+  },
+
   processSearchResponse: function(body) {
     try {
       var data = JSON.parse(body);
@@ -32,10 +42,13 @@ globalThis.soundcloud = {
           title: track.title,
           artist: (track.user && track.user.username) ? track.user.username : 'Unknown Artist',
           album: 'SoundCloud Track',
-          albumArt: track.artwork_url || (track.user ? track.user.avatar_url : ''),
+          albumArt: (track.artwork_url || (track.user ? track.user.avatar_url : '') || '').replace('-large.', '-t500x500.'),
           durationMs: track.duration || 180000,
-          streamUrl: '', // Will resolve dynamically using getTrackResolveUrls
-          source_extension: 'soundcloud'
+          streamUrl: '',
+          type: 'song',
+          source_extension: 'soundcloud',
+          apiIndex: i,
+          api_index: i
         });
       }
       return JSON.stringify(tracks);
@@ -45,42 +58,50 @@ globalThis.soundcloud = {
   },
 
   getTrackResolveUrls: function(trackId) {
-    return [
-      'https://api-v2.soundcloud.com/tracks/' + trackId + '?client_id=QNR5nrdLOvApYERC8AOUr3VjRfHnLjle'
-    ];
+    var urls = [];
+    for (var i = 0; i < this._clientIds.length; i++) {
+      urls.push(
+        'https://api-v2.soundcloud.com/tracks/' + encodeURIComponent(trackId) +
+        '?client_id=' + this._clientIds[i]
+      );
+    }
+    return urls;
   },
 
-  /**
-   * 3. THE RESOLVER LAYER (URL Protocol): Used when another metadata-only extension 
-   * (like Spotify) needs to fetch audio for a song.
-   */
-  getResolveUrl: function(title, artist, duration) {
+  getResolveUrls: function(title, artist, duration) {
     this._resolveTitle = title || '';
     this._resolveArtist = artist || '';
     this._resolveDurationMs = parseInt(duration || 0, 10) * 1000;
-    var query = (title || '') + ' ' + (artist || '');
-    return 'https://api-v2.soundcloud.com/search/tracks?q=' +
-      encodeURIComponent(query.trim()) + '&client_id=QNR5nrdLOvApYERC8AOUr3VjRfHnLjle&limit=3';
+    var query = ((title || '') + ' ' + (artist || '')).trim();
+    var urls = [];
+    for (var i = 0; i < this._clientIds.length; i++) {
+      urls.push(
+        'https://api-v2.soundcloud.com/search/tracks?q=' +
+        encodeURIComponent(query) + '&client_id=' + this._clientIds[i] + '&limit=5'
+      );
+    }
+    return urls;
   },
 
   processResolveResponse: function(body) {
     try {
       var data = JSON.parse(body);
-      
-      // Case A: Track details response (resolved from getTrackResolveUrls)
-      if (data && data.media && data.media.transcodings) {
-        var trans = data.media.transcodings;
-        for (var j = 0; j < trans.length; j++) {
-          if (trans[j].preset.indexOf('progressive') !== -1) {
-            return trans[j].url + '?client_id=QNR5nrdLOvApYERC8AOUr3VjRfHnLjle';
-          }
-        }
-        if (trans.length > 0) {
-          return trans[0].url + '?client_id=QNR5nrdLOvApYERC8AOUr3VjRfHnLjle';
-        }
+
+      // Final media endpoint response { url: "https://..." }
+      if (data && data.url && !data.media && !data.collection) {
+        var finalUrl = String(data.url);
+        return JSON.stringify({
+          url: finalUrl,
+          streamType: finalUrl.indexOf('.m3u8') !== -1 ? 'hls' : 'progressive'
+        });
       }
-      
-      // Case B: Search response (resolved from getResolveUrl)
+
+      // Case A: Track details response (from getTrackResolveUrls or URL resolve)
+      if (data && data.media && data.media.transcodings) {
+        return this._pickTranscoding(data.media.transcodings);
+      }
+
+      // Case B: Search response (from getResolveUrls)
       if (data && data.collection && data.collection.length > 0) {
         var track = null;
         var bestScore = -1;
@@ -92,22 +113,67 @@ globalThis.soundcloud = {
             track = candidate;
           }
         }
-        if (track && track.media && track.media.transcodings) {
-          var trans = track.media.transcodings;
-          for (var k = 0; k < trans.length; k++) {
-            if (trans[k].preset.indexOf('progressive') !== -1) {
-              return trans[k].url + '?client_id=QNR5nrdLOvApYERC8AOUr3VjRfHnLjle';
-            }
-          }
-          if (trans.length > 0) {
-            return trans[0].url + '?client_id=QNR5nrdLOvApYERC8AOUr3VjRfHnLjle';
-          }
+        if (track && bestScore >= 25 && track.media && track.media.transcodings) {
+          return this._pickTranscoding(track.media.transcodings);
         }
       }
     } catch (e) {}
     return '';
   },
 
+  _pickTranscoding: function(trans) {
+    if (!trans || trans.length === 0) return '';
+    var chosen = null;
+    for (var j = 0; j < trans.length; j++) {
+      if (trans[j].format && trans[j].format.protocol === 'progressive') {
+        chosen = trans[j];
+        break;
+      }
+    }
+    if (!chosen) chosen = trans[0];
+    if (!chosen || !chosen.url) return '';
+    return JSON.stringify({
+      nextRequest: {
+        url: chosen.url + '?client_id=' + this._clientId(),
+        method: 'GET'
+      }
+    });
+  },
+
+  canHandleUrl: function(url) {
+    var lower = String(url || '').toLowerCase();
+    return lower.indexOf('soundcloud.com/') !== -1;
+  },
+
+  getUrlResolveUrls: function(url) {
+    var urls = [];
+    for (var i = 0; i < this._clientIds.length; i++) {
+      urls.push(
+        'https://api-v2.soundcloud.com/resolve?url=' + encodeURIComponent(url) +
+        '&client_id=' + this._clientIds[i]
+      );
+    }
+    return urls;
+  },
+
+  processUrlResponse: function(body) {
+    try {
+      var track = JSON.parse(body);
+      if (!track || !track.title) return '';
+      return JSON.stringify({
+        id: 'soundcloud_' + (track.id || Date.now()),
+        resourceId: String(track.id || ''),
+        title: track.title,
+        artist: (track.user && track.user.username) ? track.user.username : 'Unknown Artist',
+        album: 'SoundCloud Track',
+        albumArt: (track.artwork_url || (track.user ? track.user.avatar_url : '') || '').replace('-large.', '-t500x500.'),
+        durationMs: track.duration || 180000,
+        source_extension: 'soundcloud'
+      });
+    } catch (e) {
+      return '';
+    }
+  },
 
   _scoreCandidate: function(track) {
     var targetTitle = this._normalise(this._resolveTitle);
@@ -132,7 +198,7 @@ globalThis.soundcloud = {
       var delta = Math.abs(parseInt(track.duration, 10) - this._resolveDurationMs);
       if (delta <= 3000) score += 18;
       else if (delta <= 10000) score += 8;
-      else if (delta > 45000) score -= 12;
+      else if (delta > 45000) score -= 20;
     }
 
     var versionKeywords = ['female', 'male', 'remix', 'lofi', 'lullaby', 'cover', 'acoustic', 'instrumental', 'karaoke', 'slowed', 'reverb', 'sad version', 'reprise', 'unplugged', 'sped up'];

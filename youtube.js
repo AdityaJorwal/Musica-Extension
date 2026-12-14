@@ -321,12 +321,90 @@ globalThis.youtube = {
     }
   },
 
-  // getResolveUrls exposes Piped API endpoints for the video whose ID was set via setResolveContext.
-  // js_sandbox._resolveViaUrls tries each URL in order and calls processResolveResponse on the first 200.
+  // Soundbound-aligned streaming client waterfall order:
+  //   1. VISIONOS (primary, no poToken / signatureTimestamp required)
+  //   2. WEB_REMIX (fallback, uses signatureTimestamp + poToken)
+  //   3. Secondary fallbacks: IOS, ANDROID_VR, ANDROID_MUSIC
+  getStreamingClients: function() {
+    return [
+      {
+        clientName: 'VISIONOS',
+        clientVersion: '1.02',
+        clientId: '101',
+        osVersion: '26.5.23O471',
+        apiKey: 'AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc',
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+        loginSupported: false,
+        loginRequired: false,
+        useSignatureTimestamp: false,
+        useWebPoTokens: false
+      },
+      {
+        clientName: 'WEB_REMIX',
+        clientVersion: '1.20260707.12.00',
+        clientId: '67',
+        apiKey: 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30',
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0',
+        loginSupported: true,
+        loginRequired: false,
+        useSignatureTimestamp: true,
+        useWebPoTokens: true
+      },
+      {
+        clientName: 'IOS',
+        clientVersion: '20.51.39',
+        clientId: '5',
+        osVersion: '18.2.22C152',
+        apiKey: 'AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc',
+        userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+        loginSupported: false,
+        loginRequired: false,
+        useSignatureTimestamp: false,
+        useWebPoTokens: false
+      },
+      {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.61.48',
+        clientId: '28',
+        osVersion: '12',
+        apiKey: 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8',
+        userAgent: 'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Oculus Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)',
+        loginSupported: false,
+        loginRequired: false,
+        useSignatureTimestamp: false,
+        useWebPoTokens: false
+      },
+      {
+        clientName: 'ANDROID_MUSIC',
+        clientVersion: '7.27.52',
+        clientId: '6',
+        osVersion: '11',
+        apiKey: 'AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w',
+        userAgent: 'com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip',
+        loginSupported: false,
+        loginRequired: false,
+        useSignatureTimestamp: false,
+        useWebPoTokens: false
+      }
+    ];
+  },
+
+  // Exposes Soundbound InnerTube player URLs first (intercepted by JsSandbox),
+  // followed by Piped API fallback endpoints.
   getResolveUrls: function(title, artist, durationSeconds) {
     var vid = this._pendingVideoId || '';
     if (!vid) return [];
-    return [
+    var clients = this.getStreamingClients();
+    var urls = [];
+    for (var i = 0; i < clients.length; i++) {
+      urls.push(
+        'https://music.youtube.com/youtubei/v1/player?videoId=' +
+        encodeURIComponent(vid) +
+        '&client=' +
+        encodeURIComponent(clients[i].clientName)
+      );
+    }
+    urls.push(
       'https://pipedapi.adminforge.de/streams/' + vid,
       'https://api.piped.yt/streams/' + vid,
       'https://pipedapi.moomoo.me/streams/' + vid,
@@ -334,8 +412,9 @@ globalThis.youtube = {
       'https://pipedapi.syncit.xyz/streams/' + vid,
       'https://pipedapi.tokhmi.xyz/streams/' + vid,
       'https://pipedapi.reallyaweso.me/streams/' + vid,
-      'https://pipedapi.kavin.rocks/streams/' + vid,
-    ];
+      'https://pipedapi.kavin.rocks/streams/' + vid
+    );
+    return urls;
   },
 
   setResolveContext: function(videoId) {
@@ -345,11 +424,44 @@ globalThis.youtube = {
   processResolveResponse: function(body) {
     try {
       var data = JSON.parse(body);
+
+      // 1. InnerTube /youtubei/v1/player response format (Soundbound M4A priority)
+      if (data.streamingData) {
+        if (data.playabilityStatus && data.playabilityStatus.status && data.playabilityStatus.status !== 'OK') {
+          return '';
+        }
+        var adaptive = data.streamingData.adaptiveFormats || [];
+        var regular = data.streamingData.formats || [];
+        var all = adaptive.concat(regular);
+
+        var m4a = [];
+        var otherAudio = [];
+        for (var i = 0; i < all.length; i++) {
+          var f = all[i];
+          if (!f || !f.url) continue;
+          if (f.drmFamilies || f.drmLookup) continue;
+          if (f.type && String(f.type).indexOf('otf') !== -1) continue;
+          var mime = String(f.mimeType || '').toLowerCase();
+          if (mime.indexOf('audio/') !== 0) continue;
+          if (mime.indexOf('mp4') !== -1 || mime.indexOf('m4a') !== -1) {
+            m4a.push(f);
+          } else {
+            otherAudio.push(f);
+          }
+        }
+        m4a.sort(function(a, b) { return (b.bitrate || 0) - (a.bitrate || 0); });
+        otherAudio.sort(function(a, b) { return (b.bitrate || 0) - (a.bitrate || 0); });
+        if (m4a.length > 0) return m4a[0].url || '';
+        if (otherAudio.length > 0) return otherAudio[0].url || '';
+        return '';
+      }
+
+      // 2. Piped fallback format
       var audioStreams = data.audioStreams || [];
       if (audioStreams.length === 0) return '';
-      for (var i = 0; i < audioStreams.length; i++) {
-        if ((audioStreams[i].mimeType || '').indexOf('audio/mp4') !== -1) {
-          return audioStreams[i].url || '';
+      for (var j = 0; j < audioStreams.length; j++) {
+        if ((audioStreams[j].mimeType || '').indexOf('audio/mp4') !== -1) {
+          return audioStreams[j].url || '';
         }
       }
       return audioStreams[0].url || '';
